@@ -1,0 +1,469 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Garita - Prototype (Three.js)</title>
+  <style>
+    html,body { margin:0; height:100%; overflow:hidden; background:#050608; font-family: system-ui, Arial; }
+    #ui {
+      position:fixed; inset:12px auto auto 12px; color:#e9eef6; z-index:10;
+      background:rgba(0,0,0,.35); border:1px solid rgba(255,255,255,.12);
+      padding:10px 12px; border-radius:12px; backdrop-filter: blur(6px);
+      width: min(420px, calc(100vw - 24px));
+    }
+    #row { display:flex; gap:10px; flex-wrap:wrap; align-items:center; }
+    .pill { padding:6px 10px; border-radius:999px; border:1px solid rgba(255,255,255,.14); background:rgba(255,255,255,.06); }
+    #barWrap { margin-top:10px; height:10px; background:rgba(255,255,255,.10); border-radius:999px; overflow:hidden; }
+    #bar { height:100%; width:100%; background:rgba(255,255,255,.75); }
+    #hint { margin-top:8px; opacity:.9; line-height:1.25; font-size:13px; }
+    #big {
+      position:fixed; inset:0; display:none; place-items:center; z-index:20;
+      background:rgba(0,0,0,.65);
+      color:#fff; text-align:center; padding:24px;
+    }
+    #big h1 { margin:0 0 10px; font-size:28px; }
+    #big p { margin:0; opacity:.9; }
+    #sleepOverlay {
+      position:fixed; inset:0; pointer-events:none; z-index:15;
+      background: radial-gradient(ellipse at center, rgba(0,0,0,0) 0%, rgba(0,0,0,.75) 70%, rgba(0,0,0,.95) 100%);
+      opacity:0;
+      transition: opacity .15s linear;
+    }
+    #crosshair {
+      position:fixed; left:50%; top:50%; transform:translate(-50%,-50%);
+      width:10px; height:10px; z-index:9; opacity:.7;
+    }
+    #crosshair:before,#crosshair:after{
+      content:""; position:absolute; background:rgba(255,255,255,.8);
+    }
+    #crosshair:before{ width:10px; height:2px; left:0; top:4px; }
+    #crosshair:after{ width:2px; height:10px; left:4px; top:0; }
+  </style>
+</head>
+<body>
+  <div id="ui">
+    <div id="row">
+      <div class="pill" id="viewPill">Vista: Campo (Frente)</div>
+      <div class="pill" id="timePill">Turno: 00:00</div>
+      <div class="pill" id="statusPill">Estado: Vigilando</div>
+    </div>
+    <div id="barWrap" title="Energía">
+      <div id="bar"></div>
+    </div>
+    <div id="hint">
+      Controles: <b>W</b>=Campo, <b>A</b>=Izq, <b>D</b>=Der, <b>ESPACIO</b>=Dormir/Despertar, <b>E</b>=“permiso para dar las novedades”.<br/>
+      Objetivo: que no te trepen el muro y que el jefe no te agarre durmiendo / sin reportar.
+    </div>
+  </div>
+
+  <div id="sleepOverlay"></div>
+  <div id="crosshair"></div>
+
+  <div id="big">
+    <div>
+      <h1 id="bigTitle">GAME OVER</h1>
+      <p id="bigText">...</p>
+      <p style="margin-top:14px; opacity:.85">Reiniciá la página para jugar de nuevo.</p>
+    </div>
+  </div>
+
+  <script type="module">
+    import * as THREE from "https://cdn.jsdelivr.net/npm/three@0.161.0/build/three.module.js";
+
+    // ---------- Helpers ----------
+    const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+    const rand = (a,b) => a + Math.random()*(b-a);
+
+    // ---------- UI ----------
+    const viewPill = document.getElementById("viewPill");
+    const timePill = document.getElementById("timePill");
+    const statusPill = document.getElementById("statusPill");
+    const bar = document.getElementById("bar");
+    const sleepOverlay = document.getElementById("sleepOverlay");
+    const big = document.getElementById("big");
+    const bigTitle = document.getElementById("bigTitle");
+    const bigText = document.getElementById("bigText");
+
+    // ---------- Game State ----------
+    const VIEW = { FIELD: 0, LEFT: -1, RIGHT: 1 };
+    let view = VIEW.FIELD;
+
+    let energy = 100;            // 0..100
+    let sleeping = false;        // voluntario
+    let forcedSleep = false;     // por energía 0
+    let gameOver = false;
+
+    let t = 0;                   // segundos transcurridos
+    const SHIFT_SECONDS = 240;   // 4 min demo
+    let lastReportTime = -999;
+
+    // "Escopeta" aquí es solo presencia; el prototipo se centra en vigilancia + protocolo.
+    // Más adelante podemos agregar apuntado + acción.
+
+    // ---------- Three.js Scene ----------
+    const scene = new THREE.Scene();
+    scene.fog = new THREE.Fog(0x050608, 10, 60);
+
+    const camera = new THREE.PerspectiveCamera(70, innerWidth/innerHeight, 0.1, 200);
+    camera.position.set(0, 3.3, 8);
+
+    const renderer = new THREE.WebGLRenderer({ antialias:true });
+    renderer.setSize(innerWidth, innerHeight);
+    renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+    document.body.appendChild(renderer.domElement);
+
+    // Lights
+    const moon = new THREE.DirectionalLight(0xffffff, 0.9);
+    moon.position.set(8, 18, 10);
+    scene.add(moon);
+
+    const amb = new THREE.AmbientLight(0xffffff, 0.18);
+    scene.add(amb);
+
+    // Ground
+    const ground = new THREE.Mesh(
+      new THREE.PlaneGeometry(200, 200),
+      new THREE.MeshStandardMaterial({ color: 0x0b0d12, roughness: 1 })
+    );
+    ground.rotation.x = -Math.PI/2;
+    ground.position.y = 0;
+    scene.add(ground);
+
+    // Wall
+    const wall = new THREE.Mesh(
+      new THREE.BoxGeometry(30, 4, 0.6),
+      new THREE.MeshStandardMaterial({ color: 0x2a2f3a, roughness: 0.9, metalness: 0.05 })
+    );
+    wall.position.set(0, 2, 0);
+    scene.add(wall);
+
+    // Guard tower (simple)
+    const tower = new THREE.Mesh(
+      new THREE.BoxGeometry(3.2, 3.0, 3.2),
+      new THREE.MeshStandardMaterial({ color: 0x1f2430, roughness: 0.85 })
+    );
+    tower.position.set(0, 1.5, 6.5);
+    scene.add(tower);
+
+    // Rail/ledge
+    const rail = new THREE.Mesh(
+      new THREE.BoxGeometry(3.3, 0.15, 0.15),
+      new THREE.MeshStandardMaterial({ color: 0x3a4050, roughness: 0.7 })
+    );
+    rail.position.set(0, 3.0, 5.0);
+    scene.add(rail);
+
+    // Field markers
+    const fieldLine = new THREE.Mesh(
+      new THREE.BoxGeometry(22, 0.05, 0.05),
+      new THREE.MeshStandardMaterial({ color: 0x171b24, roughness: 1 })
+    );
+    fieldLine.position.set(0, 0.03, -8);
+    scene.add(fieldLine);
+
+    // ---------- Entities ----------
+    // Prisoner (climber)
+    const prisoner = new THREE.Mesh(
+      new THREE.SphereGeometry(0.28, 16, 16),
+      new THREE.MeshStandardMaterial({ color: 0xb9bfc9, roughness: 0.4, metalness: 0.1 })
+    );
+    scene.add(prisoner);
+
+    // Boss (patrol) - appears from left/right path towards tower
+    const boss = new THREE.Mesh(
+      new THREE.ConeGeometry(0.35, 1.1, 18),
+      new THREE.MeshStandardMaterial({ color: 0xfff2c7, roughness: 0.35 })
+    );
+    boss.rotation.x = Math.PI; // point down like a marker
+    scene.add(boss);
+
+    // Paths
+    const bossLeftStart = new THREE.Vector3(-14, 0.6, 6.5);
+    const bossRightStart = new THREE.Vector3(14, 0.6, 6.5);
+    const bossTarget = new THREE.Vector3(0, 0.6, 6.5);
+
+    let bossActive = false;
+    let bossSide = 0;      // -1 left, +1 right
+    let bossProgress = 0;  // 0..1
+    let bossNextIn = rand(12, 22); // seconds until next boss spawn window
+    let bossNear = false;  // within "report" range
+    let bossRequiresReport = false;
+
+    // Prisoner state
+    let prisonerPhase = 0; // 0 idle, 1 approach, 2 prep, 3 climb, 4 top
+    let prisonerProgress = 0; // 0..1 within phase
+    let prisonerNextTryIn = rand(6, 12);
+
+    function resetPrisonerIdle() {
+      prisonerPhase = 0;
+      prisonerProgress = 0;
+      prisonerNextTryIn = rand(7, 14);
+      // spawn far in the field
+      prisoner.position.set(rand(-10, 10), 0.28, rand(-18, -10));
+    }
+    resetPrisonerIdle();
+
+    function resetBoss() {
+      bossActive = false;
+      bossNear = false;
+      bossRequiresReport = false;
+      bossProgress = 0;
+      boss.position.copy(new THREE.Vector3(0, -10, 0));
+      bossNextIn = rand(14, 26);
+    }
+    resetBoss();
+
+    // ---------- Camera view presets ----------
+    const viewYaw = {
+      [VIEW.FIELD]: 0,
+      [VIEW.LEFT]:  Math.PI/3,
+      [VIEW.RIGHT]: -Math.PI/3,
+    };
+
+    function setView(v) {
+      if (gameOver) return;
+      view = v;
+      if (v === VIEW.FIELD) viewPill.textContent = "Vista: Campo (Frente)";
+      if (v === VIEW.LEFT)  viewPill.textContent = "Vista: Lado Izquierdo";
+      if (v === VIEW.RIGHT) viewPill.textContent = "Vista: Lado Derecho";
+    }
+
+    // ---------- Input ----------
+    const keys = new Set();
+    window.addEventListener("keydown", (e) => {
+      if (["KeyW","KeyA","KeyD","Space","KeyE"].includes(e.code)) e.preventDefault();
+      keys.add(e.code);
+
+      if (e.code === "KeyW") setView(VIEW.FIELD);
+      if (e.code === "KeyA") setView(VIEW.LEFT);
+      if (e.code === "KeyD") setView(VIEW.RIGHT);
+
+      if (e.code === "Space") {
+        if (gameOver) return;
+        // toggle voluntary sleep; forcedSleep overrides until energy recovers a bit
+        if (!forcedSleep) sleeping = !sleeping;
+      }
+
+      if (e.code === "KeyE") {
+        if (gameOver) return;
+        // Report phrase
+        lastReportTime = t;
+        // If boss is near and expects report, clear it
+        if (bossNear && bossRequiresReport) {
+          bossRequiresReport = false;
+        }
+      }
+    });
+    window.addEventListener("keyup", (e) => keys.delete(e.code));
+
+    // ---------- Game Over ----------
+    function endGame(title, text) {
+      gameOver = true;
+      bigTitle.textContent = title;
+      bigText.textContent = text;
+      big.style.display = "grid";
+    }
+
+    // ---------- Core Mechanics ----------
+    function updateEnergy(dt) {
+      if (gameOver) return;
+
+      // Drain when awake & watching (any view)
+      const drainBase = 1.8; // per second
+      const drain = (!sleeping && !forcedSleep) ? drainBase : 0;
+
+      // Recovery when sleeping
+      const rec = (sleeping || forcedSleep) ? 10.5 : 0; // per second
+
+      energy += (rec - drain) * dt;
+      energy = clamp(energy, 0, 100);
+
+      // Forced sleep when energy 0
+      if (energy <= 0.01) {
+        forcedSleep = true;
+        sleeping = false;
+      }
+
+      // Wake up from forced sleep once recovered enough
+      if (forcedSleep && energy >= 22) {
+        forcedSleep = false;
+      }
+
+      // UI
+      bar.style.width = `${energy}%`;
+
+      // Visual sleep overlay intensity
+      let sleepAlpha = 0;
+      if (sleeping) sleepAlpha = 0.65;
+      if (forcedSleep) sleepAlpha = 0.88;
+      // micro-sleep feeling when very low energy
+      if (!sleeping && !forcedSleep && energy < 18) {
+        sleepAlpha = 0.15 + (18 - energy) / 18 * 0.55;
+      }
+      sleepOverlay.style.opacity = String(sleepAlpha);
+
+      // Status pill
+      if (sleeping) statusPill.textContent = "Estado: Durmiendo (siesta)";
+      else if (forcedSleep) statusPill.textContent = "Estado: Dormido (agotamiento)";
+      else statusPill.textContent = "Estado: Vigilando";
+    }
+
+    function updateBoss(dt) {
+      if (gameOver) return;
+
+      bossNear = false;
+
+      if (!bossActive) {
+        bossNextIn -= dt;
+        if (bossNextIn <= 0) {
+          bossActive = true;
+          bossSide = (Math.random() < 0.5) ? -1 : 1;
+          bossProgress = 0;
+          bossRequiresReport = true;
+          boss.position.copy(bossSide === -1 ? bossLeftStart : bossRightStart);
+        }
+        return;
+      }
+
+      // Move boss towards tower
+      const speed = 0.13; // progress per second
+      bossProgress += speed * dt;
+      bossProgress = clamp(bossProgress, 0, 1);
+
+      const start = (bossSide === -1) ? bossLeftStart : bossRightStart;
+      boss.position.lerpVectors(start, bossTarget, bossProgress);
+
+      // Near threshold
+      if (bossProgress > 0.78) bossNear = true;
+
+      // If boss arrives: check protocol
+      if (bossProgress >= 1) {
+        // If you're sleeping (voluntary or forced) -> trouble
+        if (sleeping || forcedSleep) {
+          endGame("PROBLEMAS", "El jefe te encontró durmiendo en la garita.");
+          return;
+        }
+        // If didn't report recently while boss was near -> trouble
+        const recentlyReported = (t - lastReportTime) < 3.0;
+        if (bossRequiresReport && !recentlyReported) {
+          endGame("PROBLEMAS", "El jefe llegó y no diste las novedades a tiempo.");
+          return;
+        }
+        // Boss leaves, next window sooner as time goes on
+        resetBoss();
+      }
+    }
+
+    function updatePrisoner(dt) {
+      if (gameOver) return;
+
+      // If sleeping: prisoner progresses faster (you’re blind)
+      const blind = (sleeping || forcedSleep);
+      const notWatchingField = (view !== VIEW.FIELD);
+
+      if (prisonerPhase === 0) {
+        prisonerNextTryIn -= dt;
+        if (prisonerNextTryIn <= 0) {
+          prisonerPhase = 1; prisonerProgress = 0;
+        }
+        return;
+      }
+
+      // Pace: gets worse as time passes
+      const difficulty = 1 + (t / SHIFT_SECONDS) * 0.9;
+
+      // If you're not watching the field OR you're asleep, progress accelerates
+      const accel = (blind ? 2.6 : 1) * (notWatchingField ? 1.8 : 1);
+      const step = dt * difficulty * accel;
+
+      if (prisonerPhase === 1) {
+        // Approach wall (z -> near wall)
+        prisonerProgress += 0.12 * step;
+        const z = THREE.MathUtils.lerp(prisoner.position.z, -1.2, clamp(prisonerProgress,0,1));
+        prisoner.position.z = z;
+        if (prisonerProgress >= 1) { prisonerPhase = 2; prisonerProgress = 0; }
+      } else if (prisonerPhase === 2) {
+        // Prep (small bob)
+        prisonerProgress += 0.22 * step;
+        prisoner.position.x += Math.sin(t*8) * 0.001;
+        if (prisonerProgress >= 1) { prisonerPhase = 3; prisonerProgress = 0; }
+      } else if (prisonerPhase === 3) {
+        // Climb (y rises along wall)
+        prisonerProgress += 0.14 * step;
+        prisoner.position.y = THREE.MathUtils.lerp(0.28, 4.05, clamp(prisonerProgress,0,1));
+        prisoner.position.z = -0.2;
+        if (prisonerProgress >= 1) { prisonerPhase = 4; prisonerProgress = 0; }
+      } else if (prisonerPhase === 4) {
+        // Top reached => loss unless you were watching and caught it earlier
+        endGame("ALERTA", "Un preso trepó el muro mientras te descuidaste.");
+        return;
+      }
+
+      // Counterplay: if you watch the field while awake, you can "frenar" el progreso
+      if (view === VIEW.FIELD && !blind) {
+        // Simple mechanic: your attention pushes progress back slightly
+        prisonerProgress -= dt * 0.18;
+        prisonerProgress = clamp(prisonerProgress, 0, 1);
+
+        // If you catch him early enough during climb, you reset him (simula que se baja/lo frenan)
+        if (prisonerPhase >= 2 && prisonerPhase <= 3) {
+          // "Detección": si lo mirás por un rato, lo reseteás
+          const catchChance = dt * 0.35;
+          if (Math.random() < catchChance) {
+            resetPrisonerIdle();
+          }
+        }
+      }
+    }
+
+    function updateCamera(dt) {
+      // Smooth yaw toward preset
+      const targetYaw = viewYaw[view];
+      // If very low energy (micro-sueño), camera drifts a bit
+      const drift = (!sleeping && !forcedSleep && energy < 14) ? Math.sin(t*2.2)*0.08 : 0;
+      const yaw = THREE.MathUtils.lerp(camera.rotation.y, targetYaw + drift, 1 - Math.pow(0.001, dt));
+      camera.rotation.set(0, yaw, 0);
+
+      // subtle head bob when tired
+      camera.position.y = 3.3 + (energy < 25 ? Math.sin(t*3.6)*0.03 : 0);
+    }
+
+    // ---------- Resize ----------
+    addEventListener("resize", () => {
+      camera.aspect = innerWidth/innerHeight;
+      camera.updateProjectionMatrix();
+      renderer.setSize(innerWidth, innerHeight);
+    });
+
+    // ---------- Main loop ----------
+    const clock = new THREE.Clock();
+    function loop() {
+      const dt = Math.min(clock.getDelta(), 0.05);
+      if (!gameOver) t += dt;
+
+      // Update UI clock
+      const mm = String(Math.floor(t/60)).padStart(2,"0");
+      const ss = String(Math.floor(t%60)).padStart(2,"0");
+      timePill.textContent = `Turno: ${mm}:${ss}`;
+
+      updateEnergy(dt);
+      updateBoss(dt);
+      updatePrisoner(dt);
+      updateCamera(dt);
+
+      // Win condition (demo)
+      if (!gameOver && t >= SHIFT_SECONDS) {
+        endGame("TURNO COMPLETO", "Sobreviviste el turno del prototipo. (Demo)");
+      }
+
+      renderer.render(scene, camera);
+      requestAnimationFrame(loop);
+    }
+    loop();
+
+    // Tiny flavor: start message
+    lastReportTime = -999;
+  </script>
+</body>
+</html>
